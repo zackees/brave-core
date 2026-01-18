@@ -47,6 +47,7 @@
 #include "services/network/public/mojom/url_request.mojom-shared.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "services/network/test/test_url_loader_factory.h"
+#include "services/network/test/test_utils.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
 
@@ -54,8 +55,8 @@ namespace brave_account::endpoint_client {
 
 template <typename T, typename E>
 bool operator==(const Response<T, E>& lhs, const Response<T, E>& rhs) {
-  return lhs.net_error == rhs.net_error && lhs.status_code == rhs.status_code &&
-         lhs.body == rhs.body;
+  return std::tie(lhs.net_error, lhs.status_code, lhs.body) ==
+         std::tie(rhs.net_error, rhs.status_code, rhs.body);
 }
 
 template <typename T, typename E>
@@ -105,16 +106,21 @@ struct Body<""> {
   base::Value::Dict ToValue() const { return base::Value::Dict(); }
 
   static std::optional<Body> FromValue(const base::Value& value) {
-    return value.is_dict() ? std::optional(Body()) : std::nullopt;
+    return value.is_dict() ? Body() : std::optional<Body>();
   }
 
   bool operator==(const Body&) const { return true; }
 };
 
-using RequestBody = Body<"request">;
-using SuccessBody = Body<"success">;
-using ErrorBody = Body<"error">;
-using EmptyBody = Body<"">;
+inline constexpr char kRequestKey[] = "request";
+inline constexpr char kSuccessKey[] = "success";
+inline constexpr char kErrorKey[] = "error";
+inline constexpr char kEmptyKey[] = "";
+
+using RequestBody = Body<kRequestKey>;
+using SuccessBody = Body<kSuccessKey>;
+using ErrorBody = Body<kErrorKey>;
+using EmptyBody = Body<kEmptyKey>;
 
 template <typename ResponseT>
 struct Endpoint {
@@ -140,17 +146,26 @@ using TestEndpointWithEmptySuccessBody =
 using TestEndpointWithEmptyErrorBody =
     Endpoint<Response<SuccessBody, EmptyBody>>;
 
-template <typename Request, typename Response>
+template <typename EndpointT, typename RequestT, typename ResponseT>
 struct TestCase {
+  using Endpoint = EndpointT;
+  using Request = RequestT;
+  using Response = ResponseT;
+
   std::string test_name;
   Request request;
-  net::HttpStatusCode http_status_code;
-  std::string raw_response_body;
+  int net_error;
+  net::HttpStatusCode status_code;
+  std::string body;
   Response expected_response;
 };
 
-template <typename Endpoint, typename Request, typename Response>
-class ClientTest : public testing::TestWithParam<TestCase<Request, Response>> {
+template <typename TestCase>
+class ClientTest : public testing::TestWithParam<TestCase> {
+  using Endpoint = typename TestCase::Endpoint;
+  using Request = typename TestCase::Request;
+  using Response = typename TestCase::Response;
+
  public:
   static constexpr auto kNameGenerator = [](const auto& info) {
     return info.param.test_name;
@@ -160,66 +175,49 @@ class ClientTest : public testing::TestWithParam<TestCase<Request, Response>> {
   void Interceptor(const network::ResourceRequest& resource_request) {
     const auto& test_case = this->GetParam();
 
-    // Always add a response immediately so the request does not hang,
-    // even if validations below fail early with ADD_FAILURE().
-    if constexpr (base::is_instantiation<Response, WithHeaders>) {
-      auto url_response_head = network::mojom::URLResponseHead::New();
-      url_response_head->headers = test_case.expected_response.headers;
-      test_url_loader_factory_.AddResponse(
-          resource_request.url, std::move(url_response_head),
-          test_case.raw_response_body,
-          network::URLLoaderCompletionStatus(
-              test_case.expected_response.net_error));
-    } else {
-      test_url_loader_factory_.AddResponse(resource_request.url.spec(),
-                                           test_case.raw_response_body,
-                                           test_case.http_status_code);
-    }
-
-    // Method
-    EXPECT_EQ(resource_request.method, "POST");
-    // URL
-    EXPECT_EQ(resource_request.url, GURL("https://example.com/api/query"));
-    // Request body
-    if (!resource_request.request_body) {
-      return ADD_FAILURE() << "resource_request.request_body is nullptr!";
-    }
-    const auto* elements = resource_request.request_body->elements();
-    if (!elements) {
-      return ADD_FAILURE() << "elements is nullptr!";
-    }
-    EXPECT_EQ(elements->size(), 1u);
-    const auto& element = elements->front();
+    // Validating the request.
+    EXPECT_EQ(resource_request.method, Request::Method());
+    EXPECT_EQ(resource_request.url, Endpoint::URL());
+    const auto& request_body = CHECK_DEREF(resource_request.request_body);
+    const auto& elements = CHECK_DEREF(request_body.elements());
+    CHECK_EQ(elements.size(), 1u);
+    const auto& element = elements.front();
     EXPECT_EQ(element.type(), network::DataElement::Tag::kBytes);
     const auto body = base::JSONReader::Read(
         element.As<network::DataElementBytes>().AsStringPiece(),
         base::JSON_PARSE_RFC);
-    if (!body || !body->is_dict()) {
-      return ADD_FAILURE()
-             << "body is std::nullopt or not a base::Value::Dict!";
-    }
-    const auto& dict = body->GetDict();
-    const auto* request = dict.FindString("request");
+    CHECK(body && body->is_dict());
+    const auto* request = body->GetDict().FindString(kRequestKey);
     EXPECT_NE(request, nullptr);
     EXPECT_EQ(*request, test_case.request.text);
-    // Headers
-    EXPECT_EQ(resource_request.headers.GetHeader("Content-Type"),
+    EXPECT_EQ(resource_request.headers.GetHeader(
+                  net::HttpRequestHeaders::kContentType),
               "application/json");
     if constexpr (base::is_instantiation<Request, WithHeaders>) {
-      EXPECT_EQ(resource_request.headers.GetHeader("Authorization"),
+      EXPECT_EQ(resource_request.headers.GetHeader(
+                    net::HttpRequestHeaders::kAuthorization),
                 "Bearer 12345");
     }
+
+    // Adding the response.
+    auto head = network::CreateURLResponseHead(test_case.status_code);
+    if constexpr (base::is_instantiation<Response, WithHeaders>) {
+      head->headers = test_case.expected_response.headers;
+    }
+    test_url_loader_factory_.AddResponse(
+        resource_request.url, std::move(head), test_case.body,
+        network::URLLoaderCompletionStatus(test_case.net_error));
   }
 
   void RunTestCase() {
+    const auto& test_case = this->GetParam();
+
     test_url_loader_factory_.SetInterceptor(
         base::BindRepeating(&ClientTest::Interceptor, base::Unretained(this)));
 
-    const auto& test_case = this->GetParam();
     base::test::TestFuture<Response> future;
     Client<Endpoint>::Send(test_url_loader_factory_.GetSafeWeakWrapper(),
                            test_case.request, future.GetCallback());
-
     EXPECT_EQ(future.Take(), test_case.expected_response);
   }
 
@@ -227,28 +225,32 @@ class ClientTest : public testing::TestWithParam<TestCase<Request, Response>> {
   network::TestURLLoaderFactory test_url_loader_factory_;
 };
 
-using ClientTestPlainRequest =
-    ClientTest<TestEndpoint, TestEndpoint::Request, TestEndpoint::Response>;
+using PlainRequestTestCase =
+    TestCase<TestEndpoint, TestEndpoint::Request, TestEndpoint::Response>;
+using ClientTestPlainRequest = ClientTest<PlainRequestTestCase>;
 
-using ClientTestRequestWithHeaders =
-    ClientTest<TestEndpoint,
-               WithHeaders<TestEndpoint::Request>,
-               TestEndpoint::Response>;
+using RequestWithHeadersTestCase = TestCase<TestEndpoint,
+                                            WithHeaders<TestEndpoint::Request>,
+                                            TestEndpoint::Response>;
+using ClientTestRequestWithHeaders = ClientTest<RequestWithHeadersTestCase>;
 
-using ClientTestResponseWithHeaders =
-    ClientTest<TestEndpoint,
-               TestEndpoint::Request,
-               WithHeaders<TestEndpoint::Response>>;
+using ResponseWithHeadersTestCase =
+    TestCase<TestEndpoint,
+             TestEndpoint::Request,
+             WithHeaders<TestEndpoint::Response>>;
+using ClientTestResponseWithHeaders = ClientTest<ResponseWithHeadersTestCase>;
 
-using ClientTestEmptySuccessBody =
-    ClientTest<TestEndpointWithEmptySuccessBody,
-               TestEndpointWithEmptySuccessBody::Request,
-               TestEndpointWithEmptySuccessBody::Response>;
+using EmptySuccessBodyTestCase =
+    TestCase<TestEndpointWithEmptySuccessBody,
+             TestEndpointWithEmptySuccessBody::Request,
+             TestEndpointWithEmptySuccessBody::Response>;
+using ClientTestEmptySuccessBody = ClientTest<EmptySuccessBodyTestCase>;
 
-using ClientTestEmptyErrorBody =
-    ClientTest<TestEndpointWithEmptyErrorBody,
-               TestEndpointWithEmptyErrorBody::Request,
-               TestEndpointWithEmptyErrorBody::Response>;
+using EmptyErrorBodyTestCase =
+    TestCase<TestEndpointWithEmptyErrorBody,
+             TestEndpointWithEmptyErrorBody::Request,
+             TestEndpointWithEmptyErrorBody::Response>;
+using ClientTestEmptyErrorBody = ClientTest<EmptyErrorBodyTestCase>;
 
 enum class CancelRequestOn { kSameSequence, kDifferentSequence };
 
@@ -269,38 +271,40 @@ INSTANTIATE_TEST_SUITE_P(
     PlainRequest,
     ClientTestPlainRequest,
     testing::Values(
-        TestCase<TestEndpoint::Request, TestEndpoint::Response>{
+        PlainRequestTestCase{
             .test_name = "valid_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = R"({"success": "some response"})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_OK,
+            .body = R"({"success": "some response"})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_OK,
-                                  .body = TestEndpoint::Response::SuccessBody(
-                                      "some response")}},
-        TestCase<TestEndpoint::Request, TestEndpoint::Response>{
+                                  .body = SuccessBody("some response")}},
+        PlainRequestTestCase{
             .test_name = "invalid_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_CREATED,
-            .raw_response_body = R"({"invalid": response})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_CREATED,
+            .body = R"({"invalid": response})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_CREATED,
                                   .body = std::nullopt}},
-        TestCase<TestEndpoint::Request, TestEndpoint::Response>{
+        PlainRequestTestCase{
             .test_name = "valid_error",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_BAD_REQUEST,
-            .raw_response_body = R"({"error": "some error"})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = R"({"error": "some error"})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_BAD_REQUEST,
                                   .body = base::unexpected(
-                                      TestEndpoint::Response::ErrorBody(
-                                          "some error"))}},
-        TestCase<TestEndpoint::Request, TestEndpoint::Response>{
+                                      ErrorBody("some error"))}},
+        PlainRequestTestCase{
             .test_name = "invalid_error",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_UNAUTHORIZED,
-            .raw_response_body = R"({"invalid": error})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_UNAUTHORIZED,
+            .body = R"({"invalid": error})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_UNAUTHORIZED,
                                   .body = std::nullopt}}),
@@ -313,51 +317,50 @@ TEST_P(ClientTestRequestWithHeaders, Send) {
 INSTANTIATE_TEST_SUITE_P(
     RequestWithHeaders,
     ClientTestRequestWithHeaders,
-    testing::Values(
-        TestCase<WithHeaders<TestEndpoint::Request>, TestEndpoint::Response>{
-            .test_name = "request_with_headers",
-            .request =
-                [] {
-                  WithHeaders<TestEndpoint::Request> request;
-                  request.text = "some request";
-                  request.headers.SetHeader("Authorization", "Bearer 12345");
-                  return request;
-                }(),
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = R"({"success": "some response"})",
-            .expected_response = {.net_error = net::OK,
-                                  .status_code = net::HTTP_OK,
-                                  .body = TestEndpoint::Response::SuccessBody(
-                                      "some response")}}),
+    testing::Values(RequestWithHeadersTestCase{
+        .test_name = "request_with_headers",
+        .request =
+            [] {
+              WithHeaders<TestEndpoint::Request> request;
+              request.text = "some request";
+              SetBearerToken(request, "12345");
+              return request;
+            }(),
+        .net_error = net::OK,
+        .status_code = net::HTTP_OK,
+        .body = R"({"success": "some response"})",
+        .expected_response = {.net_error = net::OK,
+                              .status_code = net::HTTP_OK,
+                              .body = SuccessBody("some response")}}),
     ClientTestRequestWithHeaders::kNameGenerator);
 
 TEST_P(ClientTestResponseWithHeaders, Receive) {
   RunTestCase();
 }
 
-INSTANTIATE_TEST_SUITE_P(
-    ResponseWithHeaders,
-    ClientTestResponseWithHeaders,
-    testing::Values(
-        TestCase<TestEndpoint::Request, WithHeaders<TestEndpoint::Response>>{
-            .test_name = "response_with_headers",
-            .request = {{"some request"}},
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = R"({"success": "some response"})",
-            .expected_response =
-                [] {
-                  WithHeaders<TestEndpoint::Response> response;
-                  response.net_error = net::OK;
-                  response.status_code = net::HTTP_OK;
-                  response.body =
-                      TestEndpoint::Response::SuccessBody("some response");
-                  response.headers =
-                      net::HttpResponseHeaders::Builder({1, 1}, "200 OK")
-                          .AddHeader("X-Test-Header", "test-value")
-                          .Build();
-                  return response;
-                }()}),
-    ClientTestResponseWithHeaders::kNameGenerator);
+INSTANTIATE_TEST_SUITE_P(ResponseWithHeaders,
+                         ClientTestResponseWithHeaders,
+                         testing::Values(ResponseWithHeadersTestCase{
+                             .test_name = "response_with_headers",
+                             .request = {{"some request"}},
+                             .net_error = net::OK,
+                             .status_code = net::HTTP_OK,
+                             .body = R"({"success": "some response"})",
+                             .expected_response =
+                                 [] {
+                                   WithHeaders<TestEndpoint::Response> response;
+                                   response.net_error = net::OK;
+                                   response.status_code = net::HTTP_OK;
+                                   response.body = SuccessBody("some response");
+                                   response.headers =
+                                       net::HttpResponseHeaders::Builder(
+                                           {1, 1}, "200 OK")
+                                           .AddHeader("X-Test-Header",
+                                                      "test-value")
+                                           .Build();
+                                   return response;
+                                 }()}),
+                         ClientTestResponseWithHeaders::kNameGenerator);
 
 TEST_P(ClientTestCancelableRequest, Cancel) {
   base::test::TestFuture<TestEndpoint::Response> future;
@@ -411,39 +414,39 @@ INSTANTIATE_TEST_SUITE_P(
     EmptySuccessBody,
     ClientTestEmptySuccessBody,
     testing::Values(
-        TestCase<TestEndpointWithEmptySuccessBody::Request,
-                 TestEndpointWithEmptySuccessBody::Response>{
+        EmptySuccessBodyTestCase{
             .test_name = "empty_success_body_with_204_no_content",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_NO_CONTENT,
-            .raw_response_body = "",
+            .net_error = net::OK,
+            .status_code = net::HTTP_NO_CONTENT,
+            .body = "",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_NO_CONTENT,
                                   .body = EmptyBody()}},
-        TestCase<TestEndpointWithEmptySuccessBody::Request,
-                 TestEndpointWithEmptySuccessBody::Response>{
+        EmptySuccessBodyTestCase{
             .test_name = "empty_success_body_with_200_and_empty_json",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = "{}",
+            .net_error = net::OK,
+            .status_code = net::HTTP_OK,
+            .body = "{}",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_OK,
                                   .body = EmptyBody()}},
-        TestCase<TestEndpointWithEmptySuccessBody::Request,
-                 TestEndpointWithEmptySuccessBody::Response>{
+        EmptySuccessBodyTestCase{
             .test_name = "empty_success_body_with_null_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = "",
+            .net_error = net::OK,
+            .status_code = net::HTTP_OK,
+            .body = "",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_OK,
                                   .body = EmptyBody()}},
-        TestCase<TestEndpointWithEmptySuccessBody::Request,
-                 TestEndpointWithEmptySuccessBody::Response>{
+        EmptySuccessBodyTestCase{
             .test_name = "empty_success_body_with_error_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_BAD_REQUEST,
-            .raw_response_body = R"({"error": "some error"})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = R"({"error": "some error"})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_BAD_REQUEST,
                                   .body = base::unexpected(
@@ -458,40 +461,40 @@ INSTANTIATE_TEST_SUITE_P(
     EmptyErrorBody,
     ClientTestEmptyErrorBody,
     testing::Values(
-        TestCase<TestEndpointWithEmptyErrorBody::Request,
-                 TestEndpointWithEmptyErrorBody::Response>{
+        EmptyErrorBodyTestCase{
             .test_name = "empty_error_body_with_400_bad_request",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_BAD_REQUEST,
-            .raw_response_body = "",
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = "",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_BAD_REQUEST,
                                   .body = base::unexpected(EmptyBody())}},
-        TestCase<TestEndpointWithEmptyErrorBody::Request,
-                 TestEndpointWithEmptyErrorBody::Response>{
+        EmptyErrorBodyTestCase{
             .test_name = "empty_error_body_with_404_and_empty_json",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_NOT_FOUND,
-            .raw_response_body = "{}",
+            .net_error = net::OK,
+            .status_code = net::HTTP_NOT_FOUND,
+            .body = "{}",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_NOT_FOUND,
                                   .body = base::unexpected(EmptyBody())}},
-        TestCase<TestEndpointWithEmptyErrorBody::Request,
-                 TestEndpointWithEmptyErrorBody::Response>{
+        EmptyErrorBodyTestCase{
             .test_name = "empty_error_body_with_null_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_INTERNAL_SERVER_ERROR,
-            .raw_response_body = "",
+            .net_error = net::OK,
+            .status_code = net::HTTP_INTERNAL_SERVER_ERROR,
+            .body = "",
             .expected_response = {.net_error = net::OK,
                                   .status_code =
                                       net::HTTP_INTERNAL_SERVER_ERROR,
                                   .body = base::unexpected(EmptyBody())}},
-        TestCase<TestEndpointWithEmptyErrorBody::Request,
-                 TestEndpointWithEmptyErrorBody::Response>{
+        EmptyErrorBodyTestCase{
             .test_name = "empty_error_body_with_success_response",
             .request = {{"some request"}},
-            .http_status_code = net::HTTP_OK,
-            .raw_response_body = R"({"success": "some response"})",
+            .net_error = net::OK,
+            .status_code = net::HTTP_OK,
+            .body = R"({"success": "some response"})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_OK,
                                   .body = SuccessBody("some response")}}),
