@@ -53,10 +53,8 @@ action("sign_app") {
 
   if (target_android_output_format == "aab") {
     target_sign_app_path = "$root_out_dir/apks/ChromePublic.aab"
-  } else if (target_cpu == "arm" || target_cpu == "x86") {
-    target_sign_app_path = "$root_out_dir/apks/ChromePublic.apk"
   } else {
-    target_sign_app_path = "$root_out_dir/apks/MonochromePublic64.apk"
+    target_sign_app_path = "$root_out_dir/apks/ChromePublic.apk"
   }
 
   outputs = [ "$brave_android_output-sign-result" ]
