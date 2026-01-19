@@ -155,7 +155,7 @@ struct TestCase {
   std::string test_name;
   Request request;
   int net_error;
-  net::HttpStatusCode status_code;
+  std::optional<net::HttpStatusCode> status_code;
   std::string body;
   Response expected_response;
 };
@@ -200,7 +200,9 @@ class ClientTest : public testing::TestWithParam<TestCase> {
     }
 
     // Adding the response.
-    auto head = network::CreateURLResponseHead(test_case.status_code);
+    auto head = test_case.status_code
+                    ? network::CreateURLResponseHead(*test_case.status_code)
+                    : network::mojom::URLResponseHead::New();
     if constexpr (base::is_instantiation<Response, WithHeaders>) {
       head->headers = test_case.expected_response.headers;
     }
@@ -271,43 +273,110 @@ INSTANTIATE_TEST_SUITE_P(
     PlainRequest,
     ClientTestPlainRequest,
     testing::Values(
+        PlainRequestTestCase{.test_name = "net_error",
+                             .request = {{"some request"}},
+                             .net_error = net::ERR_FAILED,
+                             .status_code = std::nullopt,
+                             .body = "",
+                             .expected_response = {.net_error = net::ERR_FAILED,
+                                                   .status_code = std::nullopt,
+                                                   .body = std::nullopt}},
+        PlainRequestTestCase{.test_name = "no_response_headers",
+                             .request = {{"some request"}},
+                             .net_error = net::OK,
+                             .status_code = std::nullopt,
+                             .body = "",
+                             .expected_response = {.net_error = net::OK,
+                                                   .status_code = std::nullopt,
+                                                   .body = std::nullopt}},
+        PlainRequestTestCase{.test_name = "success_empty_response",
+                             .request = {{"some request"}},
+                             .net_error = net::OK,
+                             .status_code = net::HTTP_OK,
+                             .body = "",
+                             .expected_response = {.net_error = net::OK,
+                                                   .status_code = net::HTTP_OK,
+                                                   .body = std::nullopt}},
+        PlainRequestTestCase{.test_name = "success_plain_text_response",
+                             .request = {{"some request"}},
+                             .net_error = net::OK,
+                             .status_code = net::HTTP_OK,
+                             .body = "plain text",
+                             .expected_response = {.net_error = net::OK,
+                                                   .status_code = net::HTTP_OK,
+                                                   .body = std::nullopt}},
+        PlainRequestTestCase{.test_name = "success_invalid_json_response",
+                             .request = {{"some request"}},
+                             .net_error = net::OK,
+                             .status_code = net::HTTP_OK,
+                             .body = R"({"invalid": json})",
+                             .expected_response = {.net_error = net::OK,
+                                                   .status_code = net::HTTP_OK,
+                                                   .body = std::nullopt}},
         PlainRequestTestCase{
-            .test_name = "valid_response",
+            .test_name = "success_valid_json_wrong_structure_response",
             .request = {{"some request"}},
             .net_error = net::OK,
             .status_code = net::HTTP_OK,
-            .body = R"({"success": "some response"})",
+            .body = R"({"valid": "json"})",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_OK,
-                                  .body = SuccessBody("some response")}},
-        PlainRequestTestCase{
-            .test_name = "invalid_response",
-            .request = {{"some request"}},
-            .net_error = net::OK,
-            .status_code = net::HTTP_CREATED,
-            .body = R"({"invalid": response})",
-            .expected_response = {.net_error = net::OK,
-                                  .status_code = net::HTTP_CREATED,
                                   .body = std::nullopt}},
         PlainRequestTestCase{
-            .test_name = "valid_error",
+            .test_name = "success_valid_json_right_structure_response",
+            .request = {{"some request"}},
+            .net_error = net::OK,
+            .status_code = net::HTTP_OK,
+            .body = R"({"success": "success"})",
+            .expected_response = {.net_error = net::OK,
+                                  .status_code = net::HTTP_OK,
+                                  .body = SuccessBody("success")}},
+        PlainRequestTestCase{
+            .test_name = "error_empty_response",
             .request = {{"some request"}},
             .net_error = net::OK,
             .status_code = net::HTTP_BAD_REQUEST,
-            .body = R"({"error": "some error"})",
+            .body = "",
             .expected_response = {.net_error = net::OK,
                                   .status_code = net::HTTP_BAD_REQUEST,
-                                  .body = base::unexpected(
-                                      ErrorBody("some error"))}},
+                                  .body = std::nullopt}},
         PlainRequestTestCase{
-            .test_name = "invalid_error",
+            .test_name = "error_plain_text_response",
             .request = {{"some request"}},
             .net_error = net::OK,
-            .status_code = net::HTTP_UNAUTHORIZED,
-            .body = R"({"invalid": error})",
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = "plain text",
             .expected_response = {.net_error = net::OK,
-                                  .status_code = net::HTTP_UNAUTHORIZED,
-                                  .body = std::nullopt}}),
+                                  .status_code = net::HTTP_BAD_REQUEST,
+                                  .body = std::nullopt}},
+        PlainRequestTestCase{
+            .test_name = "error_invalid_json_response",
+            .request = {{"some request"}},
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = R"({"invalid": json})",
+            .expected_response = {.net_error = net::OK,
+                                  .status_code = net::HTTP_BAD_REQUEST,
+                                  .body = std::nullopt}},
+        PlainRequestTestCase{
+            .test_name = "error_valid_json_wrong_structure_response",
+            .request = {{"some request"}},
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = R"({"valid": "json"})",
+            .expected_response = {.net_error = net::OK,
+                                  .status_code = net::HTTP_BAD_REQUEST,
+                                  .body = std::nullopt}},
+        PlainRequestTestCase{
+            .test_name = "error_valid_json_right_structure_response",
+            .request = {{"some request"}},
+            .net_error = net::OK,
+            .status_code = net::HTTP_BAD_REQUEST,
+            .body = R"({"error": "error"})",
+            .expected_response = {.net_error = net::OK,
+                                  .status_code = net::HTTP_BAD_REQUEST,
+                                  .body =
+                                      base::unexpected(ErrorBody("error"))}}),
     ClientTestPlainRequest::kNameGenerator);
 
 TEST_P(ClientTestRequestWithHeaders, Send) {
@@ -328,10 +397,10 @@ INSTANTIATE_TEST_SUITE_P(
             }(),
         .net_error = net::OK,
         .status_code = net::HTTP_OK,
-        .body = R"({"success": "some response"})",
+        .body = R"({"success": "success"})",
         .expected_response = {.net_error = net::OK,
                               .status_code = net::HTTP_OK,
-                              .body = SuccessBody("some response")}}),
+                              .body = SuccessBody("success")}}),
     ClientTestRequestWithHeaders::kNameGenerator);
 
 TEST_P(ClientTestResponseWithHeaders, Receive) {
